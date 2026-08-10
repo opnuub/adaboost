@@ -284,7 +284,7 @@ def test_strict_encoded_scan_and_rechunk_preserve_exact_bytes(
         (_cjk_record(1, "噉", "就").replace(b"\n", b"\r\n"), "CR or LF"),
         (_cjk_record(1, "噉", "就")[:-1], "terminal LF"),
         (_cjk_record(1, "噉", "就").replace(b"1\t", b"2\t", 1), "label magnitude"),
-        (b"1\tUW3:A \n", "legacy whole-line strip"),
+        (b"1\tUW3:A \n", "UW3 must contain exactly one Unicode scalar"),
         (b"1\tUW3:A\tUW4:B\tBW2:AX\n", "declared feature contract"),
     ],
 )

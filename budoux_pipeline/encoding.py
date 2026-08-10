@@ -14,6 +14,7 @@ from typing import Any, Iterable, Iterator
 from .errors import ArtifactIntegrityError, ConfigurationError
 from .feature_contracts import (
     BUDOUX_LEGACY_V1,
+    CJK_RADID_U16_V1,
     INVALID_CONTEXT,
     features_for_context,
     validate_record_contract,
@@ -344,7 +345,10 @@ class EncodedSource:
                 try:
                     record = parse_record(raw, self.max_record_bytes)
                     body = raw[:-1].decode("utf-8", errors="strict")
-                    if body.strip() != body:
+                    if (
+                        body.strip() != body
+                        and self.feature_contract != CJK_RADID_U16_V1
+                    ):
                         raise RecordError(
                             "record changes under the legacy whole-line strip"
                         )
