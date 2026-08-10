@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "source": {
+    "path": "tests/fixtures/readme_smoke_source.txt",
+    "kind": "segmented_text",
+    "encoding": "utf-8",
+    "label_scale": 1
+  },
+  "output": {
+    "run_dir": "runs/example",
+    "model_scale": 1000
+  },
+  "preparation": {
+    "conflict_threshold": 1.0,
+    "feature_threshold": 10,
+    "encoded_chunk_bytes": 4194304,
+    "max_record_bytes": 1048576
+  },
+  "training": {
+    "rounds": 10000,
+    "checkpoint_every_rounds": 100
+  },
+  "resources": {
+    "workers": 1,
+    "shard_target_bytes": 67108864,
+    "feature_block_size": 4096,
+    "active_data_buffer_bytes": 16777216,
+    "queue_capacity_items": 2,
+    "queue_message_bytes": 1048576,
+    "queue_capacity_bytes": 8388608,
+    "rss_cap_bytes": 4294967296,
+    "retained_artifact_cap_bytes": 2147483648,
+    "minimum_free_disk_bytes": 8589934592
+  }
+}

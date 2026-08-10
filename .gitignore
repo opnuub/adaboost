@@ -1,0 +1,23 @@
+# Public and test run products.
+/runs/*
+!/runs/.gitkeep
+/tests/.generated/
+/tests/.scratch/
+/.pytest_cache/
+/.mypy_cache/
+/.coverage
+/build/
+/dist/
+/*.egg-info/
+
+# Product/test bootstrap and compiler caches must stay in owned scratch roots.
+**/__pycache__/
+*.py[cod]
+*.so
+.jax_cache/
+.xla_cache/
+
+# Recognizable crash remnants are never source.
+/runs/**/.invoke-*
+/runs/**/.stage-*
+/runs/**/*.lock
