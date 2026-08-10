@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .errors import ArtifactIntegrityError, ConfigurationError
+from .feature_contracts import (
+    BUDOUX_LEGACY_V1,
+    INVALID_CONTEXT,
+    features_for_context,
+    validate_record_contract,
+)
 from .fsutil import open_regular_file
 from .records import (
     INT32_MAX,
@@ -19,30 +25,14 @@ from .records import (
     ImmutableChunkWriter,
     RecordError,
     checked_int32,
+    parse_record,
 )
 
 SEPARATOR = "\u2581"
-INVALID_CONTEXT = "\u2594"
-
-_FEATURE_LAYOUT = (
-    ("UW1", (0,)),
-    ("UW2", (1,)),
-    ("UW3", (2,)),
-    ("UW4", (3,)),
-    ("UW5", (4,)),
-    ("UW6", (5,)),
-    ("BW1", (1, 2)),
-    ("BW2", (2, 3)),
-    ("BW3", (3, 4)),
-    ("TW1", (0, 1, 2)),
-    ("TW2", (1, 2, 3)),
-    ("TW3", (2, 3, 4)),
-    ("TW4", (3, 4, 5)),
-)
 
 
 class SourceValidationError(ValueError):
-    """The public source is unstable, invalid UTF-8, or contains a TAB."""
+    """A public source is unstable or violates its declared byte contract."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +273,193 @@ class DecodedSource:
         self.identity = identity
 
 
+class EncodedSource:
+    """One-shot stable-descriptor reader for canonical encoded records."""
+
+    def __init__(
+        self,
+        path: os.PathLike[str] | str,
+        *,
+        label_scale: int,
+        feature_contract: str,
+        max_record_bytes: int,
+        expected_identity: object | None = None,
+    ) -> None:
+        checked_int32(label_scale, "label_scale")
+        if label_scale <= 0:
+            raise ValueError("label_scale must be positive")
+        if max_record_bytes <= 0:
+            raise ValueError("max_record_bytes must be positive")
+        pinned_path = _expected_path(expected_identity)
+        self.path = (
+            pinned_path
+            if pinned_path is not None
+            else Path(path).resolve(strict=True)
+        )
+        self.label_scale = label_scale
+        self.feature_contract = feature_contract
+        self.max_record_bytes = max_record_bytes
+        self.expected_identity = expected_identity
+        self.identity: SourceIdentity | None = None
+        self._started = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        if self._started:
+            raise RuntimeError("EncodedSource is one-shot")
+        self._started = True
+        try:
+            descriptor = open_regular_file(self.path)
+        except (OSError, ArtifactIntegrityError, ConfigurationError) as exc:
+            raise SourceValidationError(
+                f"cannot open encoded source: {self.path}"
+            ) from exc
+        digest = hashlib.sha256()
+        before = os.fstat(descriptor)
+        if not _matches_expected_stat(before, self.expected_identity):
+            os.close(descriptor)
+            raise SourceValidationError(
+                "encoded source descriptor identity changed before reading"
+            )
+
+        stream = os.fdopen(descriptor, "rb", buffering=0)
+        ordinal = 0
+        offset = 0
+        try:
+            while True:
+                raw = stream.readline(self.max_record_bytes + 1)
+                if not raw:
+                    break
+                if len(raw) > self.max_record_bytes:
+                    raise SourceValidationError(
+                        "encoded record "
+                        f"{ordinal + 1} at byte {offset} exceeds "
+                        f"max_record_bytes={self.max_record_bytes}"
+                    )
+                if not raw.endswith(b"\n"):
+                    raise SourceValidationError(
+                        "encoded record "
+                        f"{ordinal + 1} at byte {offset} is missing terminal LF"
+                    )
+                digest.update(raw)
+                try:
+                    record = parse_record(raw, self.max_record_bytes)
+                    body = raw[:-1].decode("utf-8", errors="strict")
+                    if body.strip() != body:
+                        raise RecordError(
+                            "record changes under the legacy whole-line strip"
+                        )
+                    validate_record_contract(
+                        record,
+                        feature_contract=self.feature_contract,
+                        label_scale=self.label_scale,
+                    )
+                except (RecordError, UnicodeDecodeError, ValueError) as exc:
+                    raise SourceValidationError(
+                        "encoded record "
+                        f"{ordinal + 1} at byte {offset} is invalid: {exc}"
+                    ) from exc
+                yield raw
+                ordinal += 1
+                offset += len(raw)
+            after = os.fstat(stream.fileno())
+            if ordinal == 0:
+                raise SourceValidationError(
+                    "encoded source contains zero records"
+                )
+        finally:
+            stream.close()
+
+        if _stable_tuple(before) != _stable_tuple(after):
+            raise SourceValidationError(
+                "encoded source changed while it was being read"
+            )
+        identity = SourceIdentity(
+            path=str(self.path),
+            device=after.st_dev,
+            inode=after.st_ino,
+            size=after.st_size,
+            mtime_ns=after.st_mtime_ns,
+            sha256=digest.hexdigest(),
+        )
+        if offset != identity.size:
+            raise SourceValidationError(
+                "encoded source byte count does not match its identity"
+            )
+        if not _matches_expected(identity, self.expected_identity):
+            raise SourceValidationError(
+                "encoded source identity or hash changed"
+            )
+        self.identity = identity
+
+
+def scan_encoded_source_for_preflight(
+    path: os.PathLike[str] | str,
+    *,
+    label_scale: int,
+    feature_contract: str,
+    max_record_bytes: int,
+    expected_identity: object | None = None,
+) -> tuple[SourceIdentity, int]:
+    """Validate/hash encoded TSV and return its exact logical row count."""
+
+    reader = EncodedSource(
+        path,
+        label_scale=label_scale,
+        feature_contract=feature_contract,
+        max_record_bytes=max_record_bytes,
+        expected_identity=expected_identity,
+    )
+    record_count = 0
+    for _ in reader:
+        record_count += 1
+    assert reader.identity is not None
+    return reader.identity, record_count
+
+
+def rechunk_encoded_to_chunks(
+    path: os.PathLike[str] | str,
+    output_dir: os.PathLike[str] | str,
+    *,
+    label_scale: int,
+    feature_contract: str,
+    encoded_chunk_bytes: int,
+    max_record_bytes: int,
+    expected_identity: object | None = None,
+) -> EncodingResult:
+    """Validate and copy exact encoded rows into immutable target chunks."""
+
+    reader = EncodedSource(
+        path,
+        label_scale=label_scale,
+        feature_contract=feature_contract,
+        max_record_bytes=max_record_bytes,
+        expected_identity=expected_identity,
+    )
+    record_count = 0
+    encoded_bytes = 0
+    feature_occurrences = 0
+    with ImmutableChunkWriter(
+        output_dir,
+        encoded_chunk_bytes,
+        max_record_bytes,
+        prefix="encoded",
+    ) as writer:
+        for raw in reader:
+            writer.write(raw)
+            record_count += 1
+            encoded_bytes += len(raw)
+            feature_occurrences += raw.count(b"\t")
+        chunks = writer.close()
+    assert reader.identity is not None
+    return EncodingResult(
+        source_identity=reader.identity,
+        chunks=chunks,
+        record_count=record_count,
+        encoded_bytes=encoded_bytes,
+        feature_occurrences=feature_occurrences,
+    )
+
+
 def scan_source(
     path: os.PathLike[str] | str,
     *,
@@ -396,14 +573,7 @@ def iter_normalized_units(
 def get_features(context: tuple[str, str, str, str, str, str]) -> tuple[str, ...]:
     """Return features in the legacy insertion order."""
 
-    if len(context) != 6:
-        raise ValueError("context must have exactly six characters")
-    features: list[str] = []
-    for name, indices in _FEATURE_LAYOUT:
-        value = "".join(context[index] for index in indices)
-        if INVALID_CONTEXT not in value:
-            features.append(f"{name}:{value}")
-    return tuple(features)
+    return features_for_context(context, BUDOUX_LEGACY_V1)
 
 
 @dataclass(slots=True)
@@ -429,10 +599,7 @@ def _legacy_line(
             f"max_record_bytes={max_record_bytes}"
         )
     if validate_tsv:
-        # Delay import-free construction above only to preserve private legacy
-        # TAB behavior.  Public records are parsed before publication.
-        from .records import parse_record
-
+        # Public records are reparsed before they can be published.
         parse_record(raw, max_record_bytes)
     return raw
 
@@ -442,6 +609,7 @@ def iter_encoded_records(
     *,
     label_scale: int,
     max_record_bytes: int,
+    feature_contract: str = BUDOUX_LEGACY_V1,
     expected_identity: object | None = None,
     reject_tabs: bool = True,
     scratch_dir: os.PathLike[str] | str | None = None,
@@ -482,7 +650,9 @@ def iter_encoded_records(
         while pending and len(pending[0].right) == 3:
             boundary = pending.popleft()
             context = boundary.left + tuple(boundary.right)
-            features = get_features(context)  # type: ignore[arg-type]
+            features = features_for_context(
+                context, feature_contract  # type: ignore[arg-type]
+            )
             label = label_scale if boundary.positive else -label_scale
             yield _legacy_line(
                 label,
@@ -508,7 +678,9 @@ def iter_encoded_records(
             3 - len(boundary.right)
         )
         context = boundary.left + right
-        features = get_features(context)  # type: ignore[arg-type]
+        features = features_for_context(
+            context, feature_contract  # type: ignore[arg-type]
+        )
         label = label_scale if boundary.positive else -label_scale
         yield _legacy_line(
             label,
@@ -525,6 +697,7 @@ def encode_to_chunks(
     label_scale: int,
     encoded_chunk_bytes: int,
     max_record_bytes: int,
+    feature_contract: str = BUDOUX_LEGACY_V1,
     expected_identity: object | None = None,
     reject_tabs: bool = True,
     scratch_dir: os.PathLike[str] | str | None = None,
@@ -547,6 +720,7 @@ def encode_to_chunks(
             path,
             label_scale=label_scale,
             max_record_bytes=max_record_bytes,
+            feature_contract=feature_contract,
             expected_identity=reader_identity,
             reject_tabs=reject_tabs,
             scratch_dir=scratch_dir,
@@ -585,6 +759,7 @@ def encode_fixture_bytes(
     *,
     label_scale: int = 1,
     max_record_bytes: int = 1 << 20,
+    feature_contract: str = BUDOUX_LEGACY_V1,
     reject_tabs: bool = True,
     scratch_dir: os.PathLike[str] | str | None = None,
     raw_chunk_bytes: int = 7,
@@ -596,6 +771,7 @@ def encode_fixture_bytes(
             source,
             label_scale=label_scale,
             max_record_bytes=max_record_bytes,
+            feature_contract=feature_contract,
             reject_tabs=reject_tabs,
             scratch_dir=scratch_dir,
             raw_chunk_bytes=raw_chunk_bytes,

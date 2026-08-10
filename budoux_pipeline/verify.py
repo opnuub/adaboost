@@ -20,7 +20,7 @@ from .audit_runner import (
 )
 from .checkpoint import read_current_checkpoint
 from .config import ResolvedConfig
-from .encoding import scan_source
+from .encoding import scan_encoded_source_for_preflight, scan_source
 from .events import EventLog
 from .fsutil import canonical_json_bytes
 from .integrity import implementation_inventory, sha256_file
@@ -520,15 +520,27 @@ def _verify_run_with_bound_scratch(
     del run_scratch_fd
     if manifest["canonical_configuration_hash"] != config.config_hash:
         raise VerificationError("RUN configuration hash changed")
-    source = scan_source(
-        config.source_path,
-        reject_tabs=True,
-        raw_chunk_bytes=min(
-            int(config["resources"]["active_data_buffer_bytes"]),
-            64 * 1024,
-        ),
-        expected_identity=manifest["source_identity"],
-    )
+    source_config = config["source"]
+    if source_config["kind"] == "encoded_tsv":
+        source, _ = scan_encoded_source_for_preflight(
+            config.source_path,
+            label_scale=int(source_config["label_scale"]),
+            feature_contract=str(source_config["feature_contract"]),
+            max_record_bytes=int(
+                config["preparation"]["max_record_bytes"]
+            ),
+            expected_identity=manifest["source_identity"],
+        )
+    else:
+        source = scan_source(
+            config.source_path,
+            reject_tabs=True,
+            raw_chunk_bytes=min(
+                int(config["resources"]["active_data_buffer_bytes"]),
+                64 * 1024,
+            ),
+            expected_identity=manifest["source_identity"],
+        )
     observed_implementation = implementation_inventory(project_root)
     if observed_implementation != manifest["implementation_inventory"]:
         raise VerificationError("implementation source inventory changed")

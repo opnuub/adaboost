@@ -15,7 +15,14 @@ from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .encoding import SourceIdentity, encode_to_chunks, scan_source
+from .encoding import (
+    SourceIdentity,
+    encode_to_chunks,
+    rechunk_encoded_to_chunks,
+    scan_encoded_source_for_preflight,
+    scan_source,
+)
+from .feature_contracts import BUDOUX_LEGACY_V1
 from .external import (
     build_feature_catalogue,
     map_and_group_records,
@@ -619,6 +626,14 @@ def prepare_run(
     if not isinstance(implementation_digest, str) or not implementation_digest:
         raise PreparationError("implementation_digest must be a nonempty string")
 
+    schema_version = data.get("schema_version", 1)
+    source_kind = _nested(data, "source", "kind")
+    source_section = data.get("source")
+    feature_contract = (
+        source_section.get("feature_contract", BUDOUX_LEGACY_V1)
+        if isinstance(source_section, Mapping)
+        else BUDOUX_LEGACY_V1
+    )
     label_scale = _nested(data, "source", "label_scale")
     conflict_threshold = _nested(
         data, "preparation", "conflict_threshold"
@@ -651,12 +666,21 @@ def prepare_run(
         raise PreparationError("encoded_chunk_bytes exceeds active data buffer")
 
     # This pass happens before any preparation stage path is created.
-    actual_source = scan_source(
-        source_path,
-        reject_tabs=True,
-        raw_chunk_bytes=min(active_buffer_bytes, 64 * 1024),
-        expected_identity=source_identity,
-    )
+    if source_kind == "encoded_tsv":
+        actual_source, _ = scan_encoded_source_for_preflight(
+            source_path,
+            label_scale=label_scale,
+            feature_contract=feature_contract,
+            max_record_bytes=max_record_bytes,
+            expected_identity=source_identity,
+        )
+    else:
+        actual_source = scan_source(
+            source_path,
+            reject_tabs=True,
+            raw_chunk_bytes=min(active_buffer_bytes, 64 * 1024),
+            expected_identity=source_identity,
+        )
 
     prepared_root = run_path / "prepared"
     manifests_root = run_path / "manifests"
@@ -682,18 +706,30 @@ def prepare_run(
     )
 
     def build_encoded(stage: Path) -> Mapping[str, Any]:
-        result = encode_to_chunks(
-            source_path,
-            stage / "chunks",
-            label_scale=label_scale,
-            encoded_chunk_bytes=encoded_chunk_bytes,
-            max_record_bytes=max_record_bytes,
-            expected_identity=actual_source,
-            reject_tabs=True,
-            scratch_dir=scratch_root,
-            raw_chunk_bytes=min(active_buffer_bytes, 64 * 1024),
-            pending_memory_bytes=pending_memory,
-        )
+        if source_kind == "encoded_tsv":
+            result = rechunk_encoded_to_chunks(
+                source_path,
+                stage / "chunks",
+                label_scale=label_scale,
+                feature_contract=feature_contract,
+                encoded_chunk_bytes=encoded_chunk_bytes,
+                max_record_bytes=max_record_bytes,
+                expected_identity=actual_source,
+            )
+        else:
+            result = encode_to_chunks(
+                source_path,
+                stage / "chunks",
+                label_scale=label_scale,
+                feature_contract=feature_contract,
+                encoded_chunk_bytes=encoded_chunk_bytes,
+                max_record_bytes=max_record_bytes,
+                expected_identity=actual_source,
+                reject_tabs=True,
+                scratch_dir=scratch_root,
+                raw_chunk_bytes=min(active_buffer_bytes, 64 * 1024),
+                pending_memory_bytes=pending_memory,
+            )
         if result.record_count == 0:
             raise PreparationError("source produced zero encoded rows")
         return {
@@ -703,19 +739,35 @@ def prepare_run(
             "chunk_count": len(result.chunks),
         }
 
+    encoded_ordering: dict[str, Any] = {
+        "record_order": (
+            "source-record-order"
+            if source_kind == "encoded_tsv"
+            else "normalized-source-boundary-order"
+        ),
+        "feature_order": (
+            "source-feature-order"
+            if source_kind == "encoded_tsv"
+            else (
+                "legacy-feature-insertion-order"
+                if schema_version == 1
+                else f"{feature_contract}-feature-insertion-order"
+            )
+        ),
+        "terminal_framing": "LF",
+        "encoded_chunk_bytes": encoded_chunk_bytes,
+        "max_record_bytes": max_record_bytes,
+    }
+    if schema_version == 2:
+        encoded_ordering["source_kind"] = source_kind
+        encoded_ordering["feature_contract"] = feature_contract
     encoded = _publish_stage(
         prepared_root,
         manifests_root,
         "01-encoded",
         identity=encoded_identity,
         inputs=common_inputs,
-        ordering={
-            "record_order": "normalized-source-boundary-order",
-            "feature_order": "legacy-feature-insertion-order",
-            "terminal_framing": "LF",
-            "encoded_chunk_bytes": encoded_chunk_bytes,
-            "max_record_bytes": max_record_bytes,
-        },
+        ordering=encoded_ordering,
         hash_buffer_bytes=min(active_buffer_bytes, 1024 * 1024),
         build=build_encoded,
     )

@@ -303,8 +303,13 @@ def _read_bootstrap_config(path: Path) -> dict[str, Any]:
         raise _BootstrapFailure(f"configuration is missing required fields: {', '.join(missing)}")
     if unknown:
         raise _BootstrapFailure(f"configuration contains unknown fields: {', '.join(unknown)}")
-    if type(value["schema_version"]) is not int or value["schema_version"] != 1:
-        raise _BootstrapFailure("schema_version must be the integer 1")
+    if (
+        type(value["schema_version"]) is not int
+        or value["schema_version"] not in {1, 2}
+    ):
+        raise _BootstrapFailure(
+            "schema_version must be the integer 1 or 2"
+        )
     output = value["output"]
     if not isinstance(output, dict):
         raise _BootstrapFailure("output must be a JSON object")

@@ -16,6 +16,12 @@ dependencies = [
 [tool.setuptools]
 packages = ["budoux_pipeline"]
 
+[tool.setuptools.package-data]
+budoux_pipeline = [
+  "data/cjk_radid_u16_v1.bin",
+  "data/cjk_radid_u16_v1.meta.json",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["--strict-config", "--strict-markers"]

@@ -9,6 +9,12 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
+from budoux_pipeline.feature_contracts import (
+    INVALID_CONTEXT,
+    get_cjk_radid_features,
+)
+from budoux_pipeline.records import serialize_record
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PIPELINE = PROJECT_ROOT / "pipeline.py"
@@ -171,6 +177,70 @@ def _write_config(
             "active_data_buffer_bytes": 1024 * 1024,
             # This must remain valid after benchmark derives the one-worker
             # child while replacing only resources.workers.
+            "queue_capacity_items": 2,
+            "queue_message_bytes": 1024,
+            "queue_capacity_bytes": 4096,
+            "rss_cap_bytes": 2 * 1024**3,
+            "retained_artifact_cap_bytes": 1024**3,
+            "minimum_free_disk_bytes": 1,
+        },
+    }
+    path.write_bytes(_canonical_json(document))
+
+
+def _write_cjk_encoded_source(path: Path) -> None:
+    contexts = (
+        (INVALID_CONTEXT, INVALID_CONTEXT, "噉", "就", "失", "業"),
+        (INVALID_CONTEXT, "噉", "就", "失", "業", INVALID_CONTEXT),
+        ("噉", "就", "失", "業", "人", "才"),
+        ("就", "失", "業", "人", "才", INVALID_CONTEXT),
+    )
+    path.write_bytes(
+        b"".join(
+            serialize_record(
+                1 if index % 2 == 0 else -1,
+                get_cjk_radid_features(context),
+            )
+            for index, context in enumerate(contexts)
+        )
+    )
+
+
+def _write_v2_encoded_config(
+    path: Path,
+    *,
+    source: Path,
+    run_dir: Path,
+    rounds: int,
+) -> None:
+    document = {
+        "schema_version": 2,
+        "source": {
+            "path": str(source),
+            "kind": "encoded_tsv",
+            "encoding": "utf-8",
+            "label_scale": 1,
+            "feature_contract": "cjk_radid_u16_v1",
+        },
+        "output": {
+            "run_dir": str(run_dir),
+            "model_scale": 1000,
+        },
+        "preparation": {
+            "conflict_threshold": 1.0,
+            "feature_threshold": 0,
+            "encoded_chunk_bytes": 4096,
+            "max_record_bytes": 1024,
+        },
+        "training": {
+            "rounds": rounds,
+            "checkpoint_every_rounds": 1,
+        },
+        "resources": {
+            "workers": 2,
+            "shard_target_bytes": 1024,
+            "feature_block_size": 32,
+            "active_data_buffer_bytes": 1024 * 1024,
             "queue_capacity_items": 2,
             "queue_message_bytes": 1024,
             "queue_capacity_bytes": 4096,
@@ -449,3 +519,102 @@ def test_public_train_verify_resume_and_benchmark_workflow(
     assert "resume source or run configuration is invalid" in (
         changed_source_resume.stderr
     )
+
+
+def test_schema_v2_encoded_cjk_public_end_to_end_workflow(
+    demo_workspace: Path,
+) -> None:
+    source = demo_workspace / "cjk-radid.tsv"
+    _write_cjk_encoded_source(source)
+
+    training_run = demo_workspace / "v2-training-run"
+    training_config = demo_workspace / "v2-training.json"
+    _write_v2_encoded_config(
+        training_config,
+        source=source,
+        run_dir=training_run,
+        rounds=1,
+    )
+
+    trained = _public_command(
+        demo_workspace,
+        "v2-train",
+        "train",
+        "--config",
+        str(training_config),
+    )
+    _assert_success(trained, "schema-v2 pipeline.py train --config")
+
+    manifest = _read_json(training_run / "RUN.json")
+    effective_source = manifest["resolved_effective_config"]["source"]
+    assert effective_source == {
+        "path": str(source),
+        "kind": "encoded_tsv",
+        "encoding": "utf-8",
+        "label_scale": 1,
+        "feature_contract": "cjk_radid_u16_v1",
+    }
+    encoded_manifest = _read_json(
+        training_run / "prepared" / "01-encoded" / "MANIFEST.json"
+    )
+    assert encoded_manifest["record_counts"]["record_count"] == 4
+    assert encoded_manifest["ordering_parameters"]["source_kind"] == (
+        "encoded_tsv"
+    )
+    assert encoded_manifest["ordering_parameters"]["feature_contract"] == (
+        "cjk_radid_u16_v1"
+    )
+
+    verified = _public_command(
+        demo_workspace,
+        "v2-verify",
+        "verify",
+        "--run-dir",
+        str(training_run),
+    )
+    _assert_success(verified, "schema-v2 pipeline.py verify --run-dir")
+    assert "at round 1" in verified.stdout
+
+    durable_before_resume = _durable_training_identity(training_run)
+    resumed = _public_command(
+        demo_workspace,
+        "v2-resume",
+        "resume",
+        "--run-dir",
+        str(training_run),
+    )
+    _assert_success(resumed, "schema-v2 pipeline.py resume --run-dir")
+    assert _durable_training_identity(training_run) == durable_before_resume
+
+    benchmark_root = demo_workspace / "v2-benchmark"
+    benchmark_config = demo_workspace / "v2-benchmark.json"
+    _write_v2_encoded_config(
+        benchmark_config,
+        source=source,
+        run_dir=benchmark_root,
+        rounds=1,
+    )
+    benchmarked = _public_command(
+        demo_workspace,
+        "v2-benchmark-command",
+        "benchmark",
+        "--config",
+        str(benchmark_config),
+        timeout=300.0,
+    )
+    _assert_success(
+        benchmarked,
+        "schema-v2 pipeline.py benchmark --config",
+    )
+    benchmark_report = _read_json(
+        benchmark_root / "benchmark-report.json"
+    )
+    for child in benchmark_report["children"].values():
+        assert child["verification_exit_code"] == 0
+    for child_name in ("one-worker", "configured-workers"):
+        child_manifest = _read_json(
+            benchmark_root / child_name / "RUN.json"
+        )
+        child_source = child_manifest["resolved_effective_config"]["source"]
+        assert child_source["kind"] == "encoded_tsv"
+        assert child_source["feature_contract"] == "cjk_radid_u16_v1"

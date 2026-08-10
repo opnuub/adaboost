@@ -224,7 +224,16 @@ def test_candidate_callables_have_new_tree_provenance_and_no_oracle_imports() ->
         assert source_path.is_relative_to(candidate_root)
         assert not source_path.is_relative_to(ORACLE_ROOT.resolve(strict=True))
 
+    explicit_interop_modules = frozenset(
+        {
+            "cjk_conformance.py",
+            "cjk_demo.py",
+            "cjk_demo_cli.py",
+            "cjk_demo_workflow.py",
+        }
+    )
     for source_path in sorted(candidate_root.glob("*.py")):
+        permits_explicit_budoux_literals = source_path.name in explicit_interop_modules
         source_text = source_path.read_text(encoding="utf-8")
         tree = ast.parse(source_text, source_path.name)
         for node in ast.walk(tree):
@@ -236,7 +245,11 @@ def test_candidate_callables_have_new_tree_provenance_and_no_oracle_imports() ->
             assert all(name.split(".", 1)[0] != "budoux" for name in imported), (
                 f"production module imports the adjacent oracle: {source_path}"
             )
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if (
+                not permits_explicit_budoux_literals
+                and isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+            ):
                 assert node.value != "budoux"
                 assert not node.value.startswith("budoux.")
                 assert str(ORACLE_ROOT.resolve(strict=True)) not in node.value

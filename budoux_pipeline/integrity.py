@@ -78,6 +78,13 @@ def _product_files(project_root: Path) -> Iterable[Path]:
         for path in sorted(package.rglob("*.py")):
             if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
                 yield path
+    assets = (
+        package / "data" / "cjk_radid_u16_v1.bin",
+        package / "data" / "cjk_radid_u16_v1.meta.json",
+    )
+    for path in assets:
+        if path.is_file() and not path.is_symlink():
+            yield path
 
 
 def implementation_inventory(project_root: Path) -> dict[str, Any]:

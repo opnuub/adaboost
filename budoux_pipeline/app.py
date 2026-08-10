@@ -17,6 +17,7 @@ from .config import (
 )
 from .encoding import (
     SourceValidationError,
+    scan_encoded_source_for_preflight,
     scan_source_for_preflight,
 )
 from .errors import (
@@ -197,6 +198,40 @@ def _checkpoint_preflight(
         raise ResourcePreflightError(str(exc)) from exc
 
 
+def _scan_source_for_preflight(
+    config: ResolvedConfig,
+    *,
+    scratch_dir: Path,
+    expected_identity: Any | None = None,
+) -> tuple[Any, int]:
+    source = config["source"]
+    resources = config["resources"]
+    if source["kind"] == "encoded_tsv":
+        return scan_encoded_source_for_preflight(
+            config.source_path,
+            label_scale=int(source["label_scale"]),
+            feature_contract=str(source["feature_contract"]),
+            max_record_bytes=int(
+                config["preparation"]["max_record_bytes"]
+            ),
+            expected_identity=expected_identity,
+        )
+    return scan_source_for_preflight(
+        config.source_path,
+        reject_tabs=True,
+        expected_identity=expected_identity,
+        raw_chunk_bytes=min(
+            int(resources["active_data_buffer_bytes"]),
+            64 * 1024,
+        ),
+        pending_memory_bytes=min(
+            int(resources["active_data_buffer_bytes"]),
+            64 * 1024,
+        ),
+        scratch_dir=scratch_dir,
+    )
+
+
 def _prepare(
     config: ResolvedConfig,
     run_dir: Path,
@@ -271,17 +306,8 @@ def _train_new(
 ) -> None:
     fingerprint, package_hash = _baseline(bootstrap)
     try:
-        source, boundary_count = scan_source_for_preflight(
-            config.source_path,
-            reject_tabs=True,
-            raw_chunk_bytes=min(
-                int(config["resources"]["active_data_buffer_bytes"]),
-                64 * 1024,
-            ),
-            pending_memory_bytes=min(
-                int(config["resources"]["active_data_buffer_bytes"]),
-                64 * 1024,
-            ),
+        source, boundary_count = _scan_source_for_preflight(
+            config,
             scratch_dir=bootstrap.scratch_dir,
         )
     except SourceValidationError as exc:
@@ -352,19 +378,10 @@ def _resume(
             detail=str(exc),
         ) from exc
     try:
-        source, boundary_count = scan_source_for_preflight(
-            config.source_path,
-            reject_tabs=True,
-            expected_identity=manifest["source_identity"],
-            raw_chunk_bytes=min(
-                int(config["resources"]["active_data_buffer_bytes"]),
-                64 * 1024,
-            ),
-            pending_memory_bytes=min(
-                int(config["resources"]["active_data_buffer_bytes"]),
-                64 * 1024,
-            ),
+        source, boundary_count = _scan_source_for_preflight(
+            config,
             scratch_dir=bootstrap.scratch_dir,
+            expected_identity=manifest["source_identity"],
         )
     except (KeyError, SourceValidationError) as exc:
         raise ArtifactIntegrityError("source identity changed since train", detail=str(exc)) from exc
@@ -442,17 +459,8 @@ def _benchmark(
 ) -> None:
     fingerprint, package_hash = _baseline(bootstrap)
     try:
-        source, boundary_count = scan_source_for_preflight(
-            config.source_path,
-            reject_tabs=True,
-            raw_chunk_bytes=min(
-                int(config["resources"]["active_data_buffer_bytes"]),
-                64 * 1024,
-            ),
-            pending_memory_bytes=min(
-                int(config["resources"]["active_data_buffer_bytes"]),
-                64 * 1024,
-            ),
+        source, boundary_count = _scan_source_for_preflight(
+            config,
             scratch_dir=bootstrap.scratch_dir,
         )
     except SourceValidationError as exc:

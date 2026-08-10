@@ -12,8 +12,15 @@ from budoux_pipeline.encoding import (
     encode_fixture_bytes,
     encode_to_chunks,
     get_features,
+    rechunk_encoded_to_chunks,
+    scan_encoded_source_for_preflight,
     scan_source,
     scan_source_for_preflight,
+)
+from budoux_pipeline.feature_contracts import (
+    CJK_RADID_U16_V1,
+    INVALID_CONTEXT,
+    get_cjk_radid_features,
 )
 from budoux_pipeline.records import (
     EncodedRecord,
@@ -228,4 +235,84 @@ def test_readme_smoke_encoding_hash_matches_pinned_oracle() -> None:
     assert encoded.count(b"\n") == 146
     assert hashlib.sha256(encoded).hexdigest() == (
         "7dc53af0ee65d7883a17223dbfbe20589eaeeee5b8f6418362fd0a51a5278999"
+    )
+
+
+def _cjk_record(label: int, left: str, right: str) -> bytes:
+    features = get_cjk_radid_features(
+        (INVALID_CONTEXT, "前", left, right, "後", INVALID_CONTEXT)
+    )
+    return serialize_record(label, features)
+
+
+def test_strict_encoded_scan_and_rechunk_preserve_exact_bytes(
+    tmp_path: Path,
+) -> None:
+    raw = _cjk_record(1, "噉", "就") + _cjk_record(-1, "失", "業")
+    record_limit = max(len(line) for line in raw.splitlines(keepends=True))
+    source = tmp_path / "source.tsv"
+    source.write_bytes(raw)
+
+    identity, rows = scan_encoded_source_for_preflight(
+        source,
+        label_scale=1,
+        feature_contract=CJK_RADID_U16_V1,
+        max_record_bytes=1024,
+    )
+    assert rows == 2
+    assert identity.sha256 == hashlib.sha256(raw).hexdigest()
+    result = rechunk_encoded_to_chunks(
+        source,
+        tmp_path / "rechunked",
+        label_scale=1,
+        feature_contract=CJK_RADID_U16_V1,
+        encoded_chunk_bytes=record_limit,
+        max_record_bytes=record_limit,
+        expected_identity=identity,
+    )
+    assert result.record_count == 2
+    assert result.feature_occurrences == 16
+    assert b"".join(
+        Path(chunk.path).read_bytes() for chunk in result.chunks
+    ) == raw
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b"", "zero records"),
+        (_cjk_record(1, "噉", "就").replace(b"\n", b"\r\n"), "CR or LF"),
+        (_cjk_record(1, "噉", "就")[:-1], "terminal LF"),
+        (_cjk_record(1, "噉", "就").replace(b"1\t", b"2\t", 1), "label magnitude"),
+        (b"1\tUW3:A \n", "legacy whole-line strip"),
+        (b"1\tUW3:A\tUW4:B\tBW2:AX\n", "declared feature contract"),
+    ],
+)
+def test_strict_encoded_scan_rejects_noncanonical_rows(
+    tmp_path: Path,
+    payload: bytes,
+    message: str,
+) -> None:
+    source = tmp_path / "bad.tsv"
+    source.write_bytes(payload)
+    with pytest.raises(SourceValidationError, match=message):
+        scan_encoded_source_for_preflight(
+            source,
+            label_scale=1,
+            feature_contract=CJK_RADID_U16_V1,
+            max_record_bytes=1024,
+        )
+
+
+def test_raw_cjk_contract_uses_same_feature_generator(tmp_path: Path) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("噉就", encoding="utf-8")
+    encoded = encode_fixture_bytes(
+        source,
+        feature_contract=CJK_RADID_U16_V1,
+        scratch_dir=tmp_path,
+    )
+    records = [parse_record(raw + b"\n") for raw in encoded.splitlines()]
+    assert records[0].features == get_cjk_radid_features(
+        (INVALID_CONTEXT, INVALID_CONTEXT, "噉", "就", INVALID_CONTEXT, INVALID_CONTEXT)
     )

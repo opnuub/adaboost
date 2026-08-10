@@ -1,4 +1,4 @@
-"""Strict schema-v1 configuration parsing and effective identity."""
+"""Strict versioned configuration parsing and effective identity."""
 
 from __future__ import annotations
 
@@ -12,7 +12,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .encoding import (
+    SourceValidationError,
+    scan_encoded_source_for_preflight,
+)
 from .errors import ArtifactIntegrityError, ConfigurationError
+from .feature_contracts import (
+    BUDOUX_LEGACY_V1,
+    SUPPORTED_FEATURE_CONTRACTS,
+)
 from .fsutil import (
     canonical_json_bytes,
     scan_utf8_source,
@@ -23,6 +31,9 @@ from .runtime import canonical_host_rss_cap
 
 
 SCHEMA_VERSION = 1
+LATEST_SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION, LATEST_SCHEMA_VERSION})
+SUPPORTED_SOURCE_KINDS = frozenset({"segmented_text", "encoded_tsv"})
 PROJECT_ROOT = Path(os.path.abspath(Path(__file__).parent.parent))
 RUNS_ROOT = PROJECT_ROOT / "runs"
 INT32_MAX = (1 << 31) - 1
@@ -32,8 +43,14 @@ INT64_MAX = (1 << 63) - 1
 _TOP_LEVEL_KEYS = frozenset(
     {"schema_version", "source", "output", "preparation", "training", "resources"}
 )
+_SOURCE_KEYS_BY_VERSION = {
+    1: frozenset({"path", "kind", "encoding", "label_scale"}),
+    2: frozenset(
+        {"path", "kind", "encoding", "label_scale", "feature_contract"}
+    ),
+}
 _SECTION_KEYS: dict[str, frozenset[str]] = {
-    "source": frozenset({"path", "kind", "encoding", "label_scale"}),
+    "source": _SOURCE_KEYS_BY_VERSION[1],
     "output": frozenset({"run_dir", "model_scale"}),
     "preparation": frozenset(
         {"conflict_threshold", "feature_threshold", "encoded_chunk_bytes", "max_record_bytes"}
@@ -283,6 +300,36 @@ class ResolvedConfig(Mapping[str, Any]):
         return self.config_hash
 
 
+def _validate_declared_source(
+    path: Path,
+    *,
+    source_kind: str,
+    feature_contract: str,
+    label_scale: int,
+    max_record_bytes: int,
+    chunk_bytes: int,
+) -> None:
+    if source_kind == "encoded_tsv":
+        try:
+            scan_encoded_source_for_preflight(
+                path,
+                label_scale=label_scale,
+                feature_contract=feature_contract,
+                max_record_bytes=max_record_bytes,
+            )
+        except SourceValidationError as exc:
+            raise ConfigurationError(
+                "encoded TSV source validation failed",
+                detail=str(exc),
+            ) from exc
+        return
+    scan_utf8_source(
+        path,
+        reject_tabs=True,
+        chunk_bytes=chunk_bytes,
+    )
+
+
 def resolve_config_data(
     value: Any,
     *,
@@ -292,13 +339,21 @@ def resolve_config_data(
     host_rss_cap_bytes: int | None = None,
     logical_cpu_count: int | None = None,
 ) -> ResolvedConfig:
-    """Validate a decoded strict-v1 object and resolve its effective values."""
+    """Validate a decoded strict versioned object and resolve effective values."""
 
     document = _require_exact_keys(value, _TOP_LEVEL_KEYS, "configuration")
-    if type(document["schema_version"]) is not int or document["schema_version"] != SCHEMA_VERSION:
-        raise ConfigurationError("schema_version must be the integer 1")
+    schema_version = document["schema_version"]
+    if (
+        type(schema_version) is not int
+        or schema_version not in SUPPORTED_SCHEMA_VERSIONS
+    ):
+        raise ConfigurationError(
+            "schema_version must be the integer 1 or 2"
+        )
     sections: dict[str, dict[str, Any]] = {}
     for section_name, expected_keys in _SECTION_KEYS.items():
+        if section_name == "source":
+            expected_keys = _SOURCE_KEYS_BY_VERSION[schema_version]
         sections[section_name] = _require_exact_keys(
             document[section_name], expected_keys, section_name
         )
@@ -310,8 +365,30 @@ def resolve_config_data(
     resources = sections["resources"]
 
     source_raw_path = _require_string(source["path"], "source.path")
-    if source["kind"] != "segmented_text" or type(source["kind"]) is not str:
-        raise ConfigurationError("source.kind must equal 'segmented_text'")
+    source_kind = source["kind"]
+    if not isinstance(source_kind, str):
+        raise ConfigurationError("source.kind must be a string")
+    if schema_version == 1:
+        if source_kind != "segmented_text":
+            raise ConfigurationError(
+                "schema-v1 source.kind must equal 'segmented_text'"
+            )
+        feature_contract = BUDOUX_LEGACY_V1
+    else:
+        if source_kind not in SUPPORTED_SOURCE_KINDS:
+            raise ConfigurationError(
+                "schema-v2 source.kind must equal "
+                "'segmented_text' or 'encoded_tsv'"
+            )
+        feature_contract = source["feature_contract"]
+        if (
+            not isinstance(feature_contract, str)
+            or feature_contract not in SUPPORTED_FEATURE_CONTRACTS
+        ):
+            raise ConfigurationError(
+                "source.feature_contract must equal "
+                "'budoux_legacy_v1' or 'cjk_radid_u16_v1'"
+            )
     if source["encoding"] != "utf-8" or type(source["encoding"]) is not str:
         raise ConfigurationError("source.encoding must equal 'utf-8'")
     label_scale = _require_integer(
@@ -415,20 +492,26 @@ def resolve_config_data(
     source_path = _resolve_source_path(source_raw_path, config_file)
     run_dir = _resolve_run_path(run_raw_path, config_file, root_path)
     if validate_source:
-        scan_utf8_source(
+        _validate_declared_source(
             source_path,
-            reject_tabs=True,
+            source_kind=source_kind,
+            feature_contract=feature_contract,
+            label_scale=label_scale,
+            max_record_bytes=max_record,
             chunk_bytes=min(active_buffer, 1024 * 1024),
         )
 
+    effective_source: dict[str, Any] = {
+        "path": str(source_path),
+        "kind": source_kind,
+        "encoding": "utf-8",
+        "label_scale": label_scale,
+    }
+    if schema_version == 2:
+        effective_source["feature_contract"] = feature_contract
     effective = {
-        "schema_version": SCHEMA_VERSION,
-        "source": {
-            "path": str(source_path),
-            "kind": "segmented_text",
-            "encoding": "utf-8",
-            "label_scale": label_scale,
-        },
+        "schema_version": schema_version,
+        "source": effective_source,
         "output": {
             "run_dir": str(run_dir),
             "model_scale": model_scale,
@@ -570,15 +653,19 @@ def load_run_config(
             detail=f"recorded {recorded_hash}, computed {resolved.config_hash}",
         )
     if validate_source:
-        scan_utf8_source(
+        source = resolved["source"]
+        _validate_declared_source(
             resolved.source_path,
-            reject_tabs=True,
+            source_kind=str(source["kind"]),
+            feature_contract=str(
+                source.get("feature_contract", BUDOUX_LEGACY_V1)
+            ),
+            label_scale=int(source["label_scale"]),
+            max_record_bytes=int(
+                resolved["preparation"]["max_record_bytes"]
+            ),
             chunk_bytes=min(
-                int(
-                    resolved["resources"][
-                        "active_data_buffer_bytes"
-                    ]
-                ),
+                int(resolved["resources"]["active_data_buffer_bytes"]),
                 1024 * 1024,
             ),
         )
@@ -610,10 +697,13 @@ def derive_benchmark_child_config(
 __all__ = [
     "INT32_MAX",
     "INT64_MAX",
+    "LATEST_SCHEMA_VERSION",
     "PROJECT_ROOT",
     "RUNS_ROOT",
     "ResolvedConfig",
     "SCHEMA_VERSION",
+    "SUPPORTED_SCHEMA_VERSIONS",
+    "SUPPORTED_SOURCE_KINDS",
     "UINT32_MAX",
     "derive_benchmark_child_config",
     "load_config",
